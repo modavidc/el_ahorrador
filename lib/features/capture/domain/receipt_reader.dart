@@ -4,6 +4,8 @@
 /// duplicates.
 library;
 
+import 'package:el_ahorrador/core/format/fmt.dart';
+
 enum ReceiptDirection { sent, received, unknown }
 
 /// App or bank the receipt comes from, as the capture rules name it.
@@ -106,13 +108,31 @@ abstract final class ReceiptReader {
   };
 
   static final _received = RegExp(
-    r'te\s*yapearon|te\s*yape[oó]|recibiste|te\s*plinearon|te\s*envi[oó]|te\s*transfiri|abono|dep[oó]sito\s*recibido',
+    r'te\s*yapearon|te\s*yape[oó]|recibiste|recibid[oa]|te\s*plinearon|'
+    r'te\s*envi[oó]|te\s*transfiri|abono|dep[oó]sito\s*recibido|'
+    r'transferencia\s*recibida',
   );
   static final _sent = RegExp(
     r'yapeaste|plineaste|enviaste|pagaste|transferiste|consumo|compra\s*aprobada|pago\s*exitoso|operaci[oó]n\s*exitosa',
   );
+
+  /// Full soles amounts, including decimal comma ("S/ 23,50") and
+  /// thousands with dot or comma ("S/ 1.234,56", "S/ 1,234.56").
   static final _money = RegExp(
-    r'(?:s\s*/\.?|pen)\s*([0-9]{1,3}(?:[,\s][0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:[.,][0-9]{1,2})?)',
+    r'(?:s\s*/\.?|pen)\s*('
+    r'[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{1,2})?|'
+    r'[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|'
+    r'[0-9]+[.,][0-9]{1,2}|'
+    r'[0-9]+'
+    r')',
+    caseSensitive: false,
+  );
+
+  /// Nearby words that mark a figure as balance, rate or promo, not the
+  /// payment itself.
+  static final _skipAmount = RegExp(
+    r'saldo|disponible|tipo\s*de\s*cambio|\bt\.?\s*c\.?\b|promoci[oó]n|'
+    r'cashback|puntos|tipo\s*cambio|exchange',
     caseSensitive: false,
   );
   static final _textDate = RegExp(
@@ -150,11 +170,19 @@ abstract final class ReceiptReader {
   /// Peruvian mobile written in full: "938 804 597".
   static final _mobile = RegExp(r'(?<!\d)9\d{2} ?\d{3} ?\d{3}(?!\d)');
 
-  /// "Enviado a:" of bank and Plin receipts, with the name after it or on
-  /// the next lines.
+  /// "Enviado a:" / BBVA "Enviaste a:" of bank and Plin receipts, with
+  /// the name after it or on the next lines.
   static final _sentTo = RegExp(
-    r'^enviado\s+a\s*:?\s*(.*)$',
+    r'^(?:enviado|enviaste)\s+a\s*:?\s*(.*)$',
     caseSensitive: false,
+  );
+
+  /// Same-line counterpart: "Yapeaste S/ 25.00 a Rosa Quispe".
+  static final _paidTo = RegExp(
+    r'(?:yapeaste|enviaste|pagaste|plineaste|transferiste).{0,48}?\ba\s+'
+    r'([A-Za-zÁÉÍÓÚÜÑáéíóúüñ][A-Za-zÁÉÍÓÚÜÑáéíóúüñ .]{1,60})\s*$',
+    caseSensitive: false,
+    multiLine: true,
   );
 
   /// "Mensaje" title of a message box (BCP), with the text on the next
@@ -215,6 +243,7 @@ abstract final class ReceiptReader {
     final counterpart = _clean(
       _sender.firstMatch(ocrText)?.group(1)?.trim() ??
           sentTo?.name ??
+          _paidTo.firstMatch(ocrText)?.group(1)?.trim() ??
           _counterpart(lines, amountLine),
     );
     return ReceiptReading(
@@ -277,17 +306,33 @@ abstract final class ReceiptReader {
 
   static int? _amount(String text) {
     for (final m in _money.allMatches(text)) {
-      var raw = m.group(1)!.replaceAll(' ', '');
-      // "1,234.50" → thousands separator; "12,50" → decimal comma.
-      if (RegExp(r',\d{1,2}$').hasMatch(raw) && !raw.contains('.')) {
-        raw = raw.replaceAll(',', '.');
-      } else {
-        raw = raw.replaceAll(',', '');
-      }
-      final value = double.tryParse(raw);
-      if (value != null && value > 0) return (value * 100).round();
+      if (_amountSkipped(text, m.start, m.end)) continue;
+      final cents = Fmt.parseCents(m.group(1)!);
+      if (cents != null && cents > 0) return cents;
     }
     return null;
+  }
+
+  /// True when the figure sits next to a balance, rate or promo label,
+  /// on the same line or the line above.
+  static bool _amountSkipped(String text, int start, int end) {
+    final lineStart = text.lastIndexOf('\n', start) + 1;
+    var lineEnd = text.indexOf('\n', end);
+    if (lineEnd < 0) lineEnd = text.length;
+    final line = text.substring(lineStart, lineEnd);
+    if (_skipAmount.hasMatch(line)) return true;
+    if (lineStart > 0) {
+      final prevBreak = text.lastIndexOf('\n', lineStart - 2);
+      final prev = text.substring(prevBreak + 1, lineStart);
+      if (_skipAmount.hasMatch(prev)) return true;
+    }
+    if (lineEnd >= text.length) return false;
+    final nextEnd = text.indexOf('\n', lineEnd + 1);
+    final next = text.substring(
+      lineEnd + 1,
+      nextEnd < 0 ? text.length : nextEnd,
+    );
+    return _skipAmount.hasMatch(next) && !_money.hasMatch(next);
   }
 
   /// Date and time written in [text], if any.

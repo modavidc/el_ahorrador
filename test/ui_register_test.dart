@@ -103,6 +103,66 @@ void main() {
     await unmount(tester);
   });
 
+  testWidgets('Saltar sin presupuesto termina la bienvenida', (tester) async {
+    await pumpHome(tester, welcome: true);
+    await tester.tap(find.text('Saltar'));
+    await settle(tester);
+    expect(find.text('Tu plata,\nen orden.'), findsNothing);
+    expect(
+      await tester.runAsync(
+        () => dependencies.preferences.get(Preference.onboardingDone),
+      ),
+      isTrue,
+    );
+    await unmount(tester);
+  });
+
+  testWidgets('el presupuesto acepta coma decimal y miles con punto', (
+    tester,
+  ) async {
+    await pumpHome(tester, welcome: true);
+    await tester.tap(find.byKey(const ValueKey('onboarding-next')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('onboarding-budget')),
+      '2400,50',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('onboarding-next')));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('Ahora no'));
+    await settle(tester);
+    expect(
+      await tester.runAsync(
+        () => dependencies.ledger.watchMonthlyBudget().first,
+      ),
+      240050,
+    );
+    await unmount(tester);
+  });
+
+  testWidgets('Saltar en el presupuesto guarda el monto escrito', (
+    tester,
+  ) async {
+    await pumpHome(tester, welcome: true);
+    await tester.tap(find.byKey(const ValueKey('onboarding-next')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('onboarding-budget')),
+      '1800',
+    );
+    await tester.pump();
+    await tester.tap(find.text('Saltar'));
+    await settle(tester);
+    expect(
+      await tester.runAsync(
+        () => dependencies.ledger.watchMonthlyBudget().first,
+      ),
+      180000,
+    );
+    await unmount(tester);
+  });
+
   testWidgets('the welcome is not shown again', (tester) async {
     await tester.runAsync(
       () => dependencies.preferences.set(Preference.onboardingDone, true),

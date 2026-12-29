@@ -52,7 +52,13 @@ class CaptureService {
       final ocrFuture = _ocr.run(path);
       final stored = await _images.persist(path);
       captureId = await _records.create(imagePath: stored, hash: hash);
-      return await _read(captureId, await ocrFuture, fileName, origin);
+      return await _read(
+        captureId,
+        await ocrFuture,
+        fileName,
+        origin,
+        fromText: false,
+      );
     } on Object {
       if (captureId != null) {
         await _records.setStatus(captureId, CaptureRecordStatus.failed);
@@ -86,6 +92,7 @@ class CaptureService {
         OcrResult(text, confidence: 100),
         sourceLabel,
         origin,
+        fromText: true,
       );
     } on Object {
       if (captureId != null) {
@@ -188,8 +195,9 @@ class CaptureService {
     String captureId,
     OcrResult ocr,
     String fileName,
-    MovementOrigin origin,
-  ) async {
+    MovementOrigin origin, {
+    required bool fromText,
+  }) async {
     final reading = ReceiptReader.read(ocr.text, now: _now());
 
     if (!reading.isReceipt) {
@@ -225,6 +233,47 @@ class CaptureService {
     }
 
     final draft = await _draft(reading, ocr.confidence);
+    final type = draft.type;
+    if (draft.amountCents != null) {
+      final similar = await _records.findSimilarPayment(
+        amountCents: draft.amountCents!,
+        type: type,
+        at: draft.at,
+        fromText: fromText,
+        counterpart: draft.details.counterpart,
+        operation: reading.operation,
+        except: captureId,
+      );
+      if (similar != null) {
+        await _mergeInto(similar, draft, reading);
+        await _records.setStatus(captureId, CaptureRecordStatus.failed);
+        return CaptureOutcome(
+          status: CaptureStatus.duplicate,
+          fileName: fileName,
+          captureId: captureId,
+          originalMovementId: similar.movementId,
+          draft: similar.draft ?? draft,
+        );
+      }
+    }
+
+    final missingAmount = draft.amountCents == null;
+    final unreviewed = !missingAmount && draft.category == null;
+    final toSave = unreviewed
+        ? CaptureDraft(
+            note: draft.note,
+            type: draft.type,
+            account: draft.account,
+            at: draft.at,
+            amountCents: draft.amountCents,
+            category: 'Otros',
+            ocrPercent: draft.ocrPercent,
+            ruleLabel: draft.ruleLabel,
+            why: 'Confirma la categoría',
+            details: draft.details,
+          )
+        : draft;
+
     await _records.saveReading(
       captureId,
       text: ocr.text,
@@ -232,26 +281,57 @@ class CaptureService {
       confidence: ocr.confidence,
       operation: reading.operation,
       sourceApp: reading.source.label,
-      draft: draft,
+      draft: toSave,
+      unreviewed: unreviewed,
     );
 
-    if (draft.why != null) {
+    if (missingAmount) {
       await _records.setStatus(captureId, CaptureRecordStatus.review);
       return CaptureOutcome(
         status: CaptureStatus.review,
         fileName: fileName,
         captureId: captureId,
-        draft: draft,
+        draft: toSave,
       );
     }
-    final movementId = await _register(captureId, draft, reading.source);
+    final movementId = await _register(captureId, toSave, reading.source);
     return CaptureOutcome(
       status: CaptureStatus.registered,
       fileName: fileName,
       captureId: captureId,
       movementId: movementId,
-      draft: draft,
+      draft: toSave,
     );
+  }
+
+  /// Folds a second source into the payment already saved: category,
+  /// counterpart and operation number when the first source lacked them.
+  Future<void> _mergeInto(
+    CaptureRecord original,
+    CaptureDraft incoming,
+    ReceiptReading reading,
+  ) async {
+    final movementId = original.movementId;
+    if (movementId == null) return;
+    final current = original.draft;
+    final betterCategory =
+        incoming.category != null &&
+        (current?.category == null ||
+            current?.category == 'Otros' ||
+            original.unreviewed);
+    final betterNote =
+        incoming.details.counterpart != null &&
+        (current?.details.counterpart == null);
+    await _ledger.attachReceipt(
+      movementId,
+      category: betterCategory ? incoming.category : null,
+      note: betterNote ? incoming.note : null,
+      details: incoming.details.isEmpty ? null : incoming.details,
+    );
+    if (reading.operation != null) {
+      await _records.rememberOperation(original.id, reading.operation!);
+    }
+    if (betterCategory) await _records.markReviewed(original.id);
   }
 
   /// Payments waiting in Por revisar, newest first.
@@ -275,13 +355,32 @@ class CaptureService {
       ruleLabel: d.ruleLabel,
       details: d.details,
     );
-    if ((draft.amountCents ?? 0) <= 0 || draft.category == null) {
+    if ((draft.amountCents ?? 0) <= 0) {
       throw ArgumentError('Falta un dato');
+    }
+    final chosen = draft.category ?? 'Otros';
+    final confirmed = CaptureDraft(
+      note: draft.note,
+      type: draft.type,
+      account: draft.account,
+      at: draft.at,
+      amountCents: draft.amountCents,
+      category: chosen,
+      ocrPercent: draft.ocrPercent,
+      ruleLabel: draft.ruleLabel,
+      details: draft.details,
+    );
+    final existing = await _records.movementOf(item.captureId);
+    if (existing != null) {
+      final movement = await _ledger.findById(existing);
+      if (movement != null) await _ledger.setCategory(movement, chosen);
+      await _records.markReviewed(item.captureId);
+      return existing;
     }
     final sourceApp = await _records.sourceApp(item.captureId);
     return _register(
       item.captureId,
-      draft,
+      confirmed,
       ReceiptSource.values.firstWhere(
         (s) => s.label == sourceApp,
         orElse: () => ReceiptSource.other,
@@ -289,8 +388,11 @@ class CaptureService {
     );
   }
 
-  Future<void> discard(InboxItem item) =>
-      _records.setStatus(item.captureId, CaptureRecordStatus.discarded);
+  Future<void> discard(InboxItem item) async {
+    final movementId = await _records.movementOf(item.captureId);
+    if (movementId != null) await _ledger.deleteById(movementId);
+    await _records.setStatus(item.captureId, CaptureRecordStatus.discarded);
+  }
 
   /// Puts a discarded payment back in Por revisar ("Deshacer").
   Future<void> restore(InboxItem item) =>
@@ -347,7 +449,7 @@ class CaptureService {
       why: r.amountCents == null
           ? 'No se leyó el monto'
           : category == null
-          ? 'Falta la categoría'
+          ? 'Confirma la categoría'
           : null,
       details: PaymentDetails(
         counterpart: r.counterpart,

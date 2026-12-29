@@ -43,14 +43,93 @@ class DriftCaptureRecords implements CaptureRecords {
       final movementId = await _movementOf(row.id);
       // A registered capture whose movement was deleted no longer counts.
       if (row.status == review || movementId != null) {
-        return CaptureRecord(
-          id: row.id,
-          draft: _draftOf(row),
-          movementId: movementId,
-        );
+        return _recordOf(row, movementId);
       }
     }
     return null;
+  }
+
+  @override
+  Future<CaptureRecord?> findSimilarPayment({
+    required int amountCents,
+    required MovementType type,
+    required DateTime at,
+    required bool fromText,
+    String? counterpart,
+    String? operation,
+    String? except,
+    Duration window = const Duration(minutes: 10),
+  }) async {
+    final processed = _status[CaptureRecordStatus.processed]!;
+    final review = _status[CaptureRecordStatus.review]!;
+    final rows = await (_db.select(
+      _db.captures,
+    )..where((c) => c.status.isIn([processed, review]))).get();
+    for (final row in rows) {
+      if (except != null && row.id == except) continue;
+      final otherText = (row.hash ?? '').startsWith('text:');
+      if (otherText == fromText) continue;
+      final draft = _draftOf(row);
+      if (draft == null) continue;
+      if (draft.amountCents != amountCents || draft.type != type) continue;
+      final movementId = await _movementOf(row.id);
+      if (row.status == processed && movementId == null) continue;
+      final otherOp =
+          draft.details.operation ?? _meta(row)['operation'] as String?;
+      if (operation != null && otherOp != null && operation != otherOp) {
+        continue;
+      }
+      if (!_withinWindow(draft.at, at, window) &&
+          !_withinWindow(
+            DateTime.fromMillisecondsSinceEpoch(row.createdAt),
+            at,
+            window,
+          )) {
+        continue;
+      }
+      if (!_sameCounterpart(draft.details.counterpart, counterpart)) continue;
+      return _recordOf(row, movementId);
+    }
+    return null;
+  }
+
+  @override
+  Future<String?> movementOf(String captureId) => _movementOf(captureId);
+
+  @override
+  Future<void> markReviewed(String captureId) async {
+    final row = await (_db.select(
+      _db.captures,
+    )..where((c) => c.id.equals(captureId))).getSingleOrNull();
+    if (row == null) return;
+    final meta = Map<String, dynamic>.from(_meta(row))..['unreviewed'] = false;
+    await (_db.update(
+      _db.captures,
+    )..where((c) => c.id.equals(captureId))).write(
+      CapturesCompanion(
+        status: Value(_status[CaptureRecordStatus.processed]!),
+        metaJson: Value(jsonEncode(meta)),
+      ),
+    );
+  }
+
+  @override
+  Future<void> rememberOperation(String captureId, String operation) async {
+    final row = await (_db.select(
+      _db.captures,
+    )..where((c) => c.id.equals(captureId))).getSingleOrNull();
+    if (row == null) return;
+    final meta = Map<String, dynamic>.from(_meta(row))
+      ..['operation'] = operation;
+    final draft = meta['draft'];
+    if (draft is Map<String, dynamic>) {
+      final details = Map<String, dynamic>.from(
+        draft['details'] as Map? ?? const {},
+      )..['operation'] = operation;
+      meta['draft'] = {...draft, 'details': details};
+    }
+    await (_db.update(_db.captures)..where((c) => c.id.equals(captureId)))
+        .write(CapturesCompanion(metaJson: Value(jsonEncode(meta))));
   }
 
   @override
@@ -82,6 +161,7 @@ class DriftCaptureRecords implements CaptureRecords {
     String? operation,
     String? sourceApp,
     CaptureDraft? draft,
+    bool unreviewed = false,
   }) => (_db.update(_db.captures)..where((c) => c.id.equals(id))).write(
     CapturesCompanion(
       ocrText: Value(text),
@@ -91,6 +171,7 @@ class DriftCaptureRecords implements CaptureRecords {
         jsonEncode({
           'origin': origin.key,
           'operation': operation,
+          'unreviewed': unreviewed,
           if (draft != null) 'draft': _draftToJson(draft),
         }),
       ),
@@ -112,30 +193,68 @@ class DriftCaptureRecords implements CaptureRecords {
   Stream<List<InboxItem>> watchInbox() =>
       (_db.select(_db.captures)
             ..where(
-              (c) => c.status.equals(_status[CaptureRecordStatus.review]!),
+              (c) => c.status.isIn([
+                _status[CaptureRecordStatus.review]!,
+                _status[CaptureRecordStatus.processed]!,
+              ]),
             )
             ..orderBy([(c) => OrderingTerm.desc(c.createdAt)]))
           .watch()
-          .map(
-            (rows) => [
-              for (final row in rows)
-                if (_draftOf(row) case final draft?)
-                  InboxItem(
-                    captureId: row.id,
-                    draft: draft,
-                    origin: MovementOrigin.fromKey(
-                      _meta(row)['origin'] as String?,
-                    ),
-                    receivedAt: DateTime.fromMillisecondsSinceEpoch(
-                      row.createdAt,
-                    ),
+          .asyncMap((rows) async {
+            final items = <InboxItem>[];
+            for (final row in rows) {
+              final draft = _draftOf(row);
+              if (draft == null) continue;
+              final review = row.status == _status[CaptureRecordStatus.review];
+              final unreviewed = _meta(row)['unreviewed'] == true;
+              if (!review && !unreviewed) continue;
+              if (unreviewed && await _movementOf(row.id) == null) continue;
+              items.add(
+                InboxItem(
+                  captureId: row.id,
+                  draft: draft,
+                  origin: MovementOrigin.fromKey(
+                    _meta(row)['origin'] as String?,
                   ),
-            ],
-          );
+                  receivedAt: DateTime.fromMillisecondsSinceEpoch(
+                    row.createdAt,
+                  ),
+                ),
+              );
+            }
+            return items;
+          });
 
   Future<String?> _movementOf(String captureId) async => (await (_db.select(
     _db.expenses,
   )..where((e) => e.captureId.equals(captureId))).get()).firstOrNull?.id;
+
+  CaptureRecord _recordOf(Capture row, String? movementId) => CaptureRecord(
+    id: row.id,
+    draft: _draftOf(row),
+    movementId: movementId,
+    fromText: (row.hash ?? '').startsWith('text:'),
+    unreviewed: _meta(row)['unreviewed'] == true,
+  );
+
+  static bool _withinWindow(DateTime a, DateTime b, Duration window) =>
+      a.difference(b).abs() <= window;
+
+  /// Empty names do not block a merge; two different names do.
+  static bool _sameCounterpart(String? a, String? b) {
+    final left = _normName(a);
+    final right = _normName(b);
+    if (left == null || right == null) return true;
+    return left == right || left.contains(right) || right.contains(left);
+  }
+
+  static String? _normName(String? name) {
+    final n = name
+        ?.toLowerCase()
+        .replaceAll(RegExp(r'[^a-záéíóúüñ0-9]+'), ' ')
+        .trim();
+    return n == null || n.isEmpty ? null : n;
+  }
 
   static Map<String, dynamic> _meta(Capture row) {
     try {

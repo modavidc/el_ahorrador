@@ -48,6 +48,18 @@ abstract interface class LedgerRepository {
 
   Future<void> setCategory(Movement m, String category);
 
+  /// Looks up one movement by id, or null when it was deleted.
+  Future<Movement?> findById(String id);
+
+  /// Completes a capture already saved: category, note and receipt data
+  /// from a second source of the same payment.
+  Future<void> attachReceipt(
+    String id, {
+    String? category,
+    String? note,
+    PaymentDetails? details,
+  });
+
   /// Registers the same movement again today ("Repetir").
   Future<String> repeat(Movement m);
 }

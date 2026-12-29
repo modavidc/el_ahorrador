@@ -119,5 +119,8 @@ void main() {
     expect(Fmt.short(3200), '3.2k');
     expect(Fmt.short(249), '249.00');
     expect(Fmt.parseCents('1,234.5'), 123450);
+    expect(Fmt.parseCents('2400,50'), 240050);
+    expect(Fmt.parseCents('2.400'), 240000);
+    expect(Fmt.parseCents('1.234,56'), 123456);
   });
 }
