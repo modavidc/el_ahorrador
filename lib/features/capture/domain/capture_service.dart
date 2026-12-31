@@ -246,6 +246,7 @@ class CaptureService {
       );
       if (similar != null) {
         await _mergeInto(similar, draft, reading);
+        await _records.markMerged(similar.id, captureId);
         await _records.setStatus(captureId, CaptureRecordStatus.failed);
         return CaptureOutcome(
           status: CaptureStatus.duplicate,
@@ -306,6 +307,7 @@ class CaptureService {
 
   /// Folds a second source into the payment already saved: category,
   /// counterpart and operation number when the first source lacked them.
+  /// What the user already changed by hand stays.
   Future<void> _mergeInto(
     CaptureRecord original,
     CaptureDraft incoming,
@@ -314,14 +316,16 @@ class CaptureService {
     final movementId = original.movementId;
     if (movementId == null) return;
     final current = original.draft;
+    final movement = await _ledger.findById(movementId);
+    if (movement == null) return;
     final betterCategory =
         incoming.category != null &&
-        (current?.category == null ||
-            current?.category == 'Otros' ||
-            original.unreviewed);
+        original.unreviewed &&
+        movement.category == current?.category;
     final betterNote =
         incoming.details.counterpart != null &&
-        (current?.details.counterpart == null);
+        current?.details.counterpart == null &&
+        movement.note == current?.note;
     await _ledger.attachReceipt(
       movementId,
       category: betterCategory ? incoming.category : null,
@@ -377,26 +381,37 @@ class CaptureService {
       await _records.markReviewed(item.captureId);
       return existing;
     }
-    final sourceApp = await _records.sourceApp(item.captureId);
     return _register(
       item.captureId,
       confirmed,
-      ReceiptSource.values.firstWhere(
-        (s) => s.label == sourceApp,
-        orElse: () => ReceiptSource.other,
-      ),
+      await _sourceOf(item.captureId),
     );
   }
 
+  Future<ReceiptSource> _sourceOf(String captureId) async {
+    final label = await _records.sourceApp(captureId);
+    return ReceiptSource.values.firstWhere(
+      (s) => s.label == label,
+      orElse: () => ReceiptSource.other,
+    );
+  }
+
+  /// Drops a payment of Por revisar, with its movement if it already counted.
   Future<void> discard(InboxItem item) async {
     final movementId = await _records.movementOf(item.captureId);
     if (movementId != null) await _ledger.deleteById(movementId);
     await _records.setStatus(item.captureId, CaptureRecordStatus.discarded);
   }
 
-  /// Puts a discarded payment back in Por revisar ("Deshacer").
-  Future<void> restore(InboxItem item) =>
-      _records.setStatus(item.captureId, CaptureRecordStatus.review);
+  /// Puts a discarded payment back as it was ("Deshacer"): registered again
+  /// when it already counted, otherwise only waiting in Por revisar.
+  Future<void> restore(InboxItem item) async {
+    final draft = item.draft;
+    if ((draft.amountCents ?? 0) <= 0 || draft.category == null) {
+      return _records.setStatus(item.captureId, CaptureRecordStatus.review);
+    }
+    await _register(item.captureId, draft, await _sourceOf(item.captureId));
+  }
 
   // ---- internals
 

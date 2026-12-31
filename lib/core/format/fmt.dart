@@ -98,7 +98,7 @@ abstract final class Fmt {
   /// "1,234.50", "1.234,56", "2400,50", "2.400" → cents.
   /// Null when the text is not a number.
   static int? parseCents(String text) {
-    var s = text.trim().replaceAll(' ', '');
+    var s = text.replaceAll(RegExp(r'\s'), '');
     s = s.replaceFirst(RegExp(r'^s/\.?', caseSensitive: false), '');
     if (s.isEmpty) return null;
     final lastComma = s.lastIndexOf(',');

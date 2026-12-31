@@ -196,6 +196,77 @@ void main() {
     });
   });
 
+  group('ReceiptReader: el saldo no tapa el monto', () {
+    const cases = <String, (String, int?)>{
+      'aviso en una línea con el saldo al final': (
+        'BCP\nBCP\nConsumo de S/ 45.90 en Metro. Saldo disponible: S/ 1,500.00',
+        4590,
+      ),
+      'aviso en una línea con el saldo al inicio': (
+        'BCP\nSaldo disponible: S/ 1,500.00. Consumo de S/ 45.90 en Metro',
+        4590,
+      ),
+      'saldo debajo, con el valor en otra línea': (
+        'BCP\nConsumo con tu tarjeta\nS/ 45.90\nSaldo disponible\nS/ 1,500.00',
+        4590,
+      ),
+      'saldo con su valor en la línea de arriba': (
+        'BCP\nSaldo disponible S/ 1,500.00\nS/ 45.90\nMetro',
+        4590,
+      ),
+      'monto y saldo etiquetado en la línea de abajo': (
+        'BCP\nS/ 45.90\nSaldo disponible S/ 1,500.00',
+        4590,
+      ),
+      'T.C. es tarjeta de crédito': (
+        'BBVA\nConsumo con tu T.C. por S/ 45.90 en Metro',
+        4590,
+      ),
+      'tipo de cambio antes del consumo': (
+        'BBVA\nT.C. S/ 3.75\nConsumo S/ 45.90\nMetro',
+        4590,
+      ),
+      'puntos ganados': (
+        'Interbank\nPagaste S/ 45.90 en Metro y ganaste 45 puntos',
+        4590,
+      ),
+      'miles con espacio': ('BCP\nConsumo\nS/ 1 234.50\nSaga', 123450),
+      'miles con espacio sin céntimos': (
+        'BCP\nConsumo\nS/ 1 234\nSaga',
+        123400,
+      ),
+      'celular en la misma línea': ('Yape\nYapeaste S/ 25 938 804 597', 2500),
+      'miles sin separador': ('BCP\nConsumo\nS/ 1500\nSaga', 150000),
+      'solo hay saldo': ('BCP\nSaldo disponible\nS/ 1,500.00', null),
+      'no se sabe cuál es el saldo': (
+        'BCP\nS/ 45.90\nSaldo disponible\nS/ 1,500.00',
+        null,
+      ),
+    };
+    for (final MapEntry(key: name, value: (text, cents)) in cases.entries) {
+      test(name, () {
+        expect(ReceiptReader.read(text, now: now).amountCents, cents);
+      });
+    }
+
+    test('un envío que dice "Monto recibido" sigue siendo un envío', () {
+      ReceiptDirection of(String text) =>
+          ReceiptReader.read(text, now: now).direction;
+      expect(
+        of('BCP\nEnviaste S/ 50.00\nMonto recibido S/ 50.00'),
+        ReceiptDirection.sent,
+      );
+      expect(
+        of('BCP\nTransferencia exitosa\nMonto recibido S/ 50.00'),
+        isNot(ReceiptDirection.received),
+      );
+      expect(
+        of('BBVA\nOperación exitosa\nTransferencia recibida\nS/ 50.00'),
+        ReceiptDirection.received,
+      );
+    });
+  });
+
   group('CaptureService núcleo', () {
     late AppDatabase db;
     late CaptureService service;
@@ -211,6 +282,10 @@ void main() {
           'comma': yapeComma,
           'saldo': bcpSaldoThenConsumo,
           'rosaShot': yapeScreenshotRosa,
+          'rosaBus': yapeScreenshotRosa.replaceFirst(
+            'Nro. de',
+            'pasaje bus\nCÓDIGO DE SEGURIDAD\n1 2 3\nNro. de',
+          ),
           'sameAmount': '''
 ¡Yapeaste!
 S/ 23.50
@@ -317,5 +392,99 @@ Nro. de operación
       expect(out.draft!.amountCents, 4590);
       expect((await movements()).single.amountCents, 4590);
     });
+
+    Future<CaptureOutcome> notice(String text) =>
+        service.processText(text, sourceLabel: 'Aviso de Yape');
+
+    test(
+      'Deshacer un descarte devuelve el gasto y lo deja por revisar',
+      () async {
+        await service.process('person');
+        final item = (await service.watchInbox().first).single;
+        await service.discard(item);
+        expect(await movements(), isEmpty);
+        expect(await service.watchInbox().first, isEmpty);
+
+        await service.restore(item);
+        expect((await movements()).single.amountCents, 3500);
+        expect(await service.watchInbox().first, hasLength(1));
+      },
+    );
+
+    test('Deshacer un descarte sin monto lo devuelve a Por revisar', () async {
+      await service.process('blurry');
+      final item = (await service.watchInbox().first).single;
+      await service.discard(item);
+      await service.restore(item);
+      expect(await service.watchInbox().first, hasLength(1));
+      expect(await movements(), isEmpty);
+    });
+
+    test('un segundo pago igual no se une a uno ya completo', () async {
+      await service.process('sent');
+      expect((await notice(yapeBodegaNotice)).status, CaptureStatus.duplicate);
+      final second = await notice(
+        'Yape\nYape\n¡Yapeaste! S/ 23.50 a Bodega Don Lucho',
+      );
+      expect(second.status, CaptureStatus.registered);
+      expect(await movements(), hasLength(2));
+    });
+
+    test(
+      'el mismo aviso repetido tras unirse sigue siendo duplicado',
+      () async {
+        await service.process('sent');
+        await notice(yapeBodegaNotice);
+        expect(
+          (await notice(yapeBodegaNotice)).status,
+          CaptureStatus.duplicate,
+        );
+        expect(await movements(), hasLength(1));
+      },
+    );
+
+    test('la captura completa la categoría provisional del aviso', () async {
+      await notice(yapeNotificationSent);
+      expect((await movements()).single.category, 'Otros');
+      expect(
+        (await service.process('rosaBus')).status,
+        CaptureStatus.duplicate,
+      );
+      expect((await movements()).single.category, 'Transporte');
+      expect(await service.watchInbox().first, isEmpty);
+    });
+
+    test('la captura no pisa la categoría elegida a mano', () async {
+      await notice(yapeNotificationSent);
+      await DriftLedgerRepository(
+        db,
+      ).setCategory((await movements()).single, 'Mercado');
+      await service.process('rosaBus');
+      expect((await movements()).single.category, 'Mercado');
+    });
+
+    test('la captura no pisa un Otros ya confirmado', () async {
+      await notice(yapeNotificationSent);
+      final item = (await service.watchInbox().first).single;
+      await service.approve(item, category: 'Otros');
+      await service.process('rosaBus');
+      expect((await movements()).single.category, 'Otros');
+    });
+
+    test(
+      'cambiar la categoría en Movimientos lo saca de Por revisar',
+      () async {
+        await service.process('person');
+        final counts = expectLater(
+          service.watchInbox().map((items) => items.length),
+          emitsInOrder([1, 0]),
+        );
+        await pumpEventQueue();
+        await DriftLedgerRepository(
+          db,
+        ).setCategory((await movements()).single, 'Comida');
+        await counts;
+      },
+    );
   });
 }

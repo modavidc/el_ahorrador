@@ -108,9 +108,18 @@ abstract final class ReceiptReader {
   };
 
   static final _received = RegExp(
-    r'te\s*yapearon|te\s*yape[oó]|recibiste|recibid[oa]|te\s*plinearon|'
-    r'te\s*envi[oó]|te\s*transfiri|abono|dep[oó]sito\s*recibido|'
-    r'transferencia\s*recibida',
+    r'te\s*yapearon|te\s*yape[oó]|recibiste|te\s*plinearon|te\s*envi[oó]|te\s*transfiri|abono|dep[oó]sito\s*recibido',
+  );
+
+  /// The user is named as the payer, whatever else the receipt says.
+  static final _youPaid = RegExp(
+    r'yapeaste|plineaste|enviaste|pagaste|transferiste',
+  );
+
+  /// "Transferencia recibida". Not "Monto recibido" nor "Recibido por",
+  /// which describe the other side of a payment sent.
+  static final _receivedTitle = RegExp(
+    r'(?<!monto\s*)recibid[oa]\b(?!\s*por\b)',
   );
   static final _sent = RegExp(
     r'yapeaste|plineaste|enviaste|pagaste|transferiste|consumo|compra\s*aprobada|pago\s*exitoso|operaci[oó]n\s*exitosa',
@@ -120,19 +129,37 @@ abstract final class ReceiptReader {
   /// thousands with dot or comma ("S/ 1.234,56", "S/ 1,234.56").
   static final _money = RegExp(
     r'(?:s\s*/\.?|pen)\s*('
-    r'[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{1,2})?|'
-    r'[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|'
+    r'[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{1,2})?(?!\d)|'
+    r'[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?(?!\d)|'
+    // Thousands with a space: "S/ 1 234.50". Without cents, one group only,
+    // so a phone number on the same line is not swallowed.
+    r'[0-9]{1,3}(?:[ \u00a0][0-9]{3})+[.,][0-9]{1,2}(?!\d)|'
+    r'[0-9]{1,3}[ \u00a0][0-9]{3}(?![ \u00a0]?\d)|'
     r'[0-9]+[.,][0-9]{1,2}|'
     r'[0-9]+'
     r')',
     caseSensitive: false,
   );
 
-  /// Nearby words that mark a figure as balance, rate or promo, not the
-  /// payment itself.
-  static final _skipAmount = RegExp(
-    r'saldo|disponible|tipo\s*de\s*cambio|\bt\.?\s*c\.?\b|promoci[oó]n|'
-    r'cashback|puntos|tipo\s*cambio|exchange',
+  /// Words that name a figure as balance, rate or promo, not the payment.
+  static final _otherFigure = RegExp(
+    r'saldo|disponible|tipo\s*(?:de\s*)?cambio|\bt\.?\s*c\b|'
+    r'promoci[oó]n|cashback|puntos|exchange',
+    caseSensitive: false,
+  );
+
+  /// The same words right after the figure: "S/ 1,500.00 saldo disponible".
+  static final _otherFigureAfter = RegExp(
+    r'^[ \t:–-]*(?:de\s+|en\s+)?(?:tu\s+)?'
+    r'(?:saldo|disponible|tipo\s*(?:de\s*)?cambio|cashback|puntos)',
+    caseSensitive: false,
+  );
+
+  /// Words that name the figure of the payment itself.
+  static final _paymentWord = RegExp(
+    r'yape(?:aste|aron|[oó])|plin(?:easte|earon|e[oó])|envi(?:aste|ado|[oó])|'
+    r'pag(?:aste|o|ado)\b|transferiste|transferencia|consumo|compra|recibiste|'
+    r'recibid[oa]|abono|dep[oó]sito|total|operaci[oó]n\s*exitosa|retiro',
     caseSensitive: false,
   );
   static final _textDate = RegExp(
@@ -218,6 +245,10 @@ abstract final class ReceiptReader {
     final text = ocrText.toLowerCase();
     final source = _source(text);
     final direction = _received.hasMatch(text)
+        ? ReceiptDirection.received
+        : _youPaid.hasMatch(text)
+        ? ReceiptDirection.sent
+        : _receivedTitle.hasMatch(text)
         ? ReceiptDirection.received
         : _sent.hasMatch(text)
         ? ReceiptDirection.sent
@@ -305,34 +336,62 @@ abstract final class ReceiptReader {
   }
 
   static int? _amount(String text) {
-    for (final m in _money.allMatches(text)) {
-      if (_amountSkipped(text, m.start, m.end)) continue;
-      final cents = Fmt.parseCents(m.group(1)!);
+    final figures = _money.allMatches(text).toList();
+    for (var i = 0; i < figures.length; i++) {
+      if (_isOtherFigure(text, figures, i)) continue;
+      final cents = Fmt.parseCents(figures[i].group(1)!);
       if (cents != null && cents > 0) return cents;
     }
     return null;
   }
 
-  /// True when the figure sits next to a balance, rate or promo label,
-  /// on the same line or the line above.
-  static bool _amountSkipped(String text, int start, int end) {
-    final lineStart = text.lastIndexOf('\n', start) + 1;
-    var lineEnd = text.indexOf('\n', end);
-    if (lineEnd < 0) lineEnd = text.length;
-    final line = text.substring(lineStart, lineEnd);
-    if (_skipAmount.hasMatch(line)) return true;
-    if (lineStart > 0) {
-      final prevBreak = text.lastIndexOf('\n', lineStart - 2);
-      final prev = text.substring(prevBreak + 1, lineStart);
-      if (_skipAmount.hasMatch(prev)) return true;
+  /// True when the label of figure [i] says balance, rate or promo.
+  ///
+  /// The label is the text before it on its line, or the line above when it
+  /// stands alone; words that belong to another figure do not count. When
+  /// a figure has no payment word at all, the label may also follow it.
+  static bool _isOtherFigure(String text, List<RegExpMatch> figures, int i) {
+    final start = figures[i].start;
+    final end = figures[i].end;
+    final previousEnd = i == 0 ? 0 : figures[i - 1].end;
+    final nextStart = i + 1 < figures.length
+        ? figures[i + 1].start
+        : text.length;
+
+    final lead = text.substring(previousEnd, start).split('\n');
+    final sameLine = lead.last;
+    final label = RegExp('[a-záéíóúñ]', caseSensitive: false).hasMatch(sameLine)
+        ? sameLine
+        // Only whole lines: the tail of the previous figure's line is its own.
+        : lead.length > (i == 0 ? 1 : 2)
+        ? lead[lead.length - 2]
+        : '';
+    if (_lastIsOther(label)) return true;
+    if (_paymentWord.hasMatch(lead.join('\n'))) return false;
+
+    final trail = text.substring(end, nextStart).split('\n');
+    final nextFigureOnLine = trail.length == 1 && i + 1 < figures.length;
+    if (!nextFigureOnLine && _otherFigureAfter.hasMatch(trail.first)) {
+      return true;
     }
-    if (lineEnd >= text.length) return false;
-    final nextEnd = text.indexOf('\n', lineEnd + 1);
-    final next = text.substring(
-      lineEnd + 1,
-      nextEnd < 0 ? text.length : nextEnd,
-    );
-    return _skipAmount.hasMatch(next) && !_money.hasMatch(next);
+    return trail.length > 1 &&
+        trail.first.trim().isEmpty &&
+        _otherFigureAfter.hasMatch(trail[1]) &&
+        !(trail.length == 2 && i + 1 < figures.length);
+  }
+
+  /// Whether the word closest to the figure names a balance, rate or promo.
+  /// "T.C." next to a payment word is a credit card, not an exchange rate.
+  static bool _lastIsOther(String label) {
+    final other = _otherFigure.allMatches(label).lastOrNull;
+    if (other == null) return false;
+    final payment = _paymentWord.allMatches(label).lastOrNull;
+    if (payment == null) return true;
+    final isCard = RegExp(
+      r'^t\.?\s*c$',
+      caseSensitive: false,
+    ).hasMatch(other.group(0)!);
+    return !isCard && other.start > payment.start;
   }
 
   /// Date and time written in [text], if any.

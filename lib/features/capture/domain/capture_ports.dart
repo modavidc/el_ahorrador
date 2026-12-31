@@ -76,7 +76,8 @@ abstract interface class CaptureRecords {
 
   /// Same payment seen from the other source (notification vs image):
   /// same amount and direction, within [window], sources differ.
-  /// Counterpart must agree when both sides have one.
+  /// Counterpart must agree when both sides have one. A payment already
+  /// seen from both sources is complete and never matches again.
   Future<CaptureRecord?> findSimilarPayment({
     required int amountCents,
     required MovementType type,
@@ -93,6 +94,10 @@ abstract interface class CaptureRecords {
 
   /// Marks a provisionally saved capture as confirmed.
   Future<void> markReviewed(String captureId);
+
+  /// Notes that [mergedId] was the second source of [captureId]: the same
+  /// image or text again is then a duplicate of it.
+  Future<void> markMerged(String captureId, String mergedId);
 
   /// Stores the operation number on an earlier capture of the same payment.
   Future<void> rememberOperation(String captureId, String operation);
