@@ -104,16 +104,19 @@ void main() {
 
     expect(find.text('4 imágenes procesadas'), findsOneWidget);
     expect(
-      find.text('1 registrado · 1 por revisar · 1 duplicado · 1 con error'),
+      find.text('2 registrados · 1 duplicado · 1 con error'),
       findsOneWidget,
     );
     expect(find.text('No es un comprobante'), findsOneWidget);
     expect(find.text('Duplicado · omitido'), findsOneWidget);
 
-    await tester.tap(find.text('Ver Por revisar'));
+    await tester.tap(find.text('Listo'));
+    await tester.pumpAndSettle();
+    expect(find.text('1 pago necesita un dato'), findsOneWidget);
+    await tester.tap(find.text('Revisar'));
     await tester.pumpAndSettle();
     expect(find.text('Yapeaste a Rosa Quispe M.'), findsOneWidget);
-    expect(find.text('Falta la categoría'), findsWidgets);
+    expect(find.text('Confirma la categoría'), findsWidgets);
 
     await tester.tap(find.text('Otros'));
     await tester.pumpAndSettle();

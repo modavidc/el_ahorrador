@@ -29,7 +29,8 @@ class _InboxScreenState extends State<InboxScreen> {
   final _amount = <String, int>{};
 
   String? _categoryOf(InboxItem i) =>
-      _category[i.captureId] ?? i.draft.category;
+      _category[i.captureId] ??
+      (i.draft.why == 'Confirma la categoría' ? null : i.draft.category);
   int? _amountOf(InboxItem i) => _amount[i.captureId] ?? i.draft.amountCents;
 
   bool _ready(InboxItem i) => _categoryOf(i) != null && (_amountOf(i) ?? 0) > 0;
@@ -169,13 +170,14 @@ class _InboxCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final d = item.draft;
-    final needsCategory = d.category == null;
+    final needsCategory =
+        d.category == null || d.why == 'Confirma la categoría';
     final needsAmount = d.amountCents == null;
     final style = CategoryStyle.forName(category);
     final missing = (amountCents ?? 0) <= 0
         ? 'Falta el monto'
         : category == null
-        ? 'Falta la categoría'
+        ? 'Confirma la categoría'
         : null;
     return PaperCard(
       radius: DesignRadius.menu,

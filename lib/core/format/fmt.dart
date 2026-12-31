@@ -94,9 +94,36 @@ abstract final class Fmt {
     return buffer.toString();
   }
 
-  /// "1,234.50" → 123450; null when the text is not a number.
+  /// Reads a typed or OCR amount in Peruvian and US punctuation:
+  /// "1,234.50", "1.234,56", "2400,50", "2.400" → cents.
+  /// Null when the text is not a number.
   static int? parseCents(String text) {
-    final value = double.tryParse(text.replaceAll(',', '').trim());
+    var s = text.replaceAll(RegExp(r'\s'), '');
+    s = s.replaceFirst(RegExp(r'^s/\.?', caseSensitive: false), '');
+    if (s.isEmpty) return null;
+    final lastComma = s.lastIndexOf(',');
+    final lastDot = s.lastIndexOf('.');
+    final String normalized;
+    if (lastComma >= 0 && lastDot >= 0) {
+      normalized = lastComma > lastDot
+          ? s.replaceAll('.', '').replaceAll(',', '.')
+          : s.replaceAll(',', '');
+    } else if (lastComma >= 0) {
+      final decimals = s.length - lastComma - 1;
+      final onlyOne = s.indexOf(',') == lastComma;
+      normalized = onlyOne && decimals > 0 && decimals <= 2
+          ? s.replaceAll(',', '.')
+          : s.replaceAll(',', '');
+    } else if (lastDot >= 0) {
+      final decimals = s.length - lastDot - 1;
+      final dots = '.'.allMatches(s).length;
+      normalized = dots == 1 && decimals > 0 && decimals <= 2
+          ? s
+          : s.replaceAll('.', '');
+    } else {
+      normalized = s;
+    }
+    final value = double.tryParse(normalized);
     return value == null ? null : (value * 100).round();
   }
 }

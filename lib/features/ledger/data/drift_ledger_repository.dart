@@ -262,6 +262,72 @@ class DriftLedgerRepository implements LedgerRepository {
     );
   }
 
+  @override
+  Future<Movement?> findById(String id) async {
+    final db = _db;
+    final query = db.select(db.expenses).join([
+      leftOuterJoin(
+        db.categories,
+        db.categories.id.equalsExp(db.expenses.categoryId),
+      ),
+      leftOuterJoin(
+        db.subcategories,
+        db.subcategories.id.equalsExp(db.expenses.subcategoryId),
+      ),
+      leftOuterJoin(
+        db.accounts,
+        db.accounts.id.equalsExp(db.expenses.accountId),
+      ),
+      leftOuterJoin(
+        db.captures,
+        db.captures.id.equalsExp(db.expenses.captureId),
+      ),
+    ])..where(db.expenses.id.equals(id));
+    final row = await query.getSingleOrNull();
+    if (row == null) return null;
+    return _fromRow(
+      _Row(
+        expense: row.readTable(db.expenses),
+        category: row.readTableOrNull(db.categories)?.name,
+        subcategory: row.readTableOrNull(db.subcategories)?.name,
+        accountName: row.readTableOrNull(db.accounts)?.name,
+        ocrConfidence: row.readTableOrNull(db.captures)?.ocrConfidence,
+        captureMeta: row.readTableOrNull(db.captures)?.metaJson,
+      ),
+    );
+  }
+
+  @override
+  Future<void> attachReceipt(
+    String id, {
+    String? category,
+    String? note,
+    PaymentDetails? details,
+  }) async {
+    final categoryId = category == null ? null : await _categoryId(category);
+    await (_db.update(_db.expenses)..where((e) => e.id.equals(id))).write(
+      ExpensesCompanion(
+        categoryId: categoryId == null
+            ? const Value.absent()
+            : Value(categoryId),
+        description: note == null ? const Value.absent() : Value(note),
+        vendor: details?.counterpart == null
+            ? const Value.absent()
+            : Value(details!.counterpart),
+        message: details?.message == null
+            ? const Value.absent()
+            : Value(details!.message),
+        counterpartPhone: details?.counterpartPhone == null
+            ? const Value.absent()
+            : Value(details!.counterpartPhone),
+        operation: details?.operation == null
+            ? const Value.absent()
+            : Value(details!.operation),
+        updatedAt: Value(DateTime.now().millisecondsSinceEpoch),
+      ),
+    );
+  }
+
   /// Registers the same movement again today ("Repetir").
   @override
   Future<String> repeat(Movement m) => addEntry(

@@ -73,8 +73,12 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     );
   }
 
-  void _skip() =>
-      widget.onFinish(OnboardingResult(budgetCents: _confirmedBudget));
+  void _skip() {
+    // On the budget step the typed amount is already valid or Continuar
+    // would be disabled; keep it even if the user skips the last step.
+    final typed = _step >= 1 ? _typedBudget : null;
+    widget.onFinish(OnboardingResult(budgetCents: typed ?? _confirmedBudget));
+  }
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -241,6 +245,14 @@ class _Budget extends StatelessWidget {
           ],
         ),
       ),
+      if (controller.text.trim().isNotEmpty &&
+          (Fmt.parseCents(controller.text) ?? 0) <= 0) ...[
+        const SizedBox(height: 8),
+        Text(
+          'Escribe un monto válido, por ejemplo 2400 o 2,400.50.',
+          style: DesignText.small.copyWith(color: DesignColors.red),
+        ),
+      ],
       const SizedBox(height: 14),
       Wrap(
         spacing: 8,

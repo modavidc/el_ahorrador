@@ -213,7 +213,8 @@ Celular
 
     test('Por revisar keeps the receipt details until approved', () async {
       final out = await service.process('interbankPlin');
-      expect(out.status, CaptureStatus.review);
+      expect(out.status, CaptureStatus.registered);
+      expect((await movements()).single.category, 'Otros');
       final item = (await service.watchInbox().first).single;
       await service.approve(item, category: 'Casa');
       final m = (await movements()).single;
@@ -242,8 +243,15 @@ Celular
 
       await ledger.setCategoryLetters(const CategoryLetters({}));
       final out = await service.process('interbankPlin');
-      expect(out.status, CaptureStatus.review);
-      expect(out.draft!.why, 'Falta la categoría');
+      expect(out.status, CaptureStatus.registered);
+      expect(out.draft!.why, 'Confirma la categoría');
+      expect(
+        (await movements())
+            .where((m) => m.id == out.movementId)
+            .single
+            .category,
+        'Otros',
+      );
     });
 
     test('a known word in the message picks the category', () async {
@@ -255,16 +263,20 @@ Celular
       expect(m.details.message, 'Prueba comida');
     });
 
-    test('a Plin without a message waits for its category', () async {
-      final out = await service.process('interbankPlin');
-      expect(out.status, CaptureStatus.review);
-      expect(out.draft!.why, 'Falta la categoría');
-      expect(
-        out.draft!.details.counterpart,
-        'Lucia Fernanda Paz R Ojas Torres',
-      );
-      expect(out.draft!.details.counterpartPhone, '321');
-    });
+    test(
+      'a Plin without a message is saved and waits for confirmation',
+      () async {
+        final out = await service.process('interbankPlin');
+        expect(out.status, CaptureStatus.registered);
+        expect(out.draft!.why, 'Confirma la categoría');
+        expect((await movements()).single.amountCents, 101);
+        expect(
+          out.draft!.details.counterpart,
+          'Lucia Fernanda Paz R Ojas Torres',
+        );
+        expect(out.draft!.details.counterpartPhone, '321');
+      },
+    );
 
     test('a manual entry has no receipt details', () async {
       await DriftLedgerRepository(
@@ -290,25 +302,31 @@ Celular
       expect((await service.process('sent')).status, CaptureStatus.registered);
     });
 
-    test('missing category or amount goes to Por revisar', () async {
-      final person = await service.process('person');
-      expect(person.status, CaptureStatus.review);
-      expect(person.draft!.why, 'Falta la categoría');
-      final blurry = await service.process('blurry');
-      expect(blurry.draft!.why, 'No se leyó el monto');
-      expect(await movements(), isEmpty);
+    test(
+      'unknown category is saved as Otros and stays in Por revisar',
+      () async {
+        final person = await service.process('person');
+        expect(person.status, CaptureStatus.registered);
+        expect(person.draft!.why, 'Confirma la categoría');
+        expect((await movements()).single.category, 'Otros');
+        expect((await movements()).single.amountCents, 3500);
 
-      final inbox = await service.watchInbox().first;
-      expect(inbox, hasLength(2));
-      final item = inbox.firstWhere((i) => i.captureId == person.captureId);
-      await expectLater(service.approve(item), throwsArgumentError);
-      await service.approve(item, category: 'Otros');
-      expect((await movements()).single.category, 'Otros');
+        final blurry = await service.process('blurry');
+        expect(blurry.status, CaptureStatus.review);
+        expect(blurry.draft!.why, 'No se leyó el monto');
+        expect(await movements(), hasLength(1));
 
-      final rest = (await service.watchInbox().first).single;
-      await service.discard(rest);
-      expect(await service.watchInbox().first, isEmpty);
-    });
+        final inbox = await service.watchInbox().first;
+        expect(inbox, hasLength(2));
+        final item = inbox.firstWhere((i) => i.captureId == person.captureId);
+        await service.approve(item, category: 'Comida');
+        expect((await movements()).single.category, 'Comida');
+
+        final rest = (await service.watchInbox().first).single;
+        await service.discard(rest);
+        expect(await service.watchInbox().first, isEmpty);
+      },
+    );
 
     test('bank account names resolve to the user account', () async {
       await service.process('bcp');
